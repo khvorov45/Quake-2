@@ -372,6 +372,122 @@ procedure void fixed_string_write_string(Fixed_String* fstr, String text) {
 }
 
 //
+// SECTION Game
+//
+
+typedef enum {
+	ca_uninitialized,
+	ca_disconnected, 	// not talking to a server
+	ca_connecting,		// sending request packets to the server
+	ca_connected,		// netchan_t established, waiting for svc_serverdata
+	ca_active			// game views should be displayed
+} Client_State;
+
+// TODO sort out this mess
+
+typedef enum {
+	NS_CLIENT,
+	NS_SERVER
+} netsrc_t;
+
+typedef struct {
+	bool allowoverflow;
+	bool overflowed;		// set to true if the buffer size failed
+	u8* data;
+	i32 maxsize;
+	i32 cursize;
+	i32 readcount;
+} sizebuf_t;
+
+#define	MAX_MSGLEN	1400
+typedef struct {
+	bool	fatal_error;
+	netsrc_t	sock;
+	int			last_received;
+	int			last_sent;			// for retransmits
+	int			incoming_sequence;
+	int			incoming_acknowledged;
+	int			incoming_reliable_acknowledged;	// single bit
+	int			incoming_reliable_sequence;		// single bit, maintained local
+	int			outgoing_sequence;
+	int			reliable_sequence;			// single bit
+	int			last_reliable_sequence;		// sequence number of last send
+
+	//  reliable staging and holding areas
+	sizebuf_t	message;						// writing buffer to send to server
+	u8		message_buf[MAX_MSGLEN - 16];		// leave space for header
+
+	// message is copied to this buffer when it is first transfered
+	int			reliable_length;
+	u8		reliable_buf[MAX_MSGLEN - 16];	// unacked reliable message
+} netchan_t;
+
+// Persistant through an arbitrary number of server connections
+global_variable struct {
+	Client_State state;
+
+	enum {
+		key_game,
+		key_console,
+		key_menu
+	} key_dest;
+
+	int			framecount;
+	int			realtime;			// always increasing, no clamping, etc
+	float		frametime;			// seconds since last frame
+
+	// screen rendering information
+	float		disable_screen;			// showing loading plaque between levels or changing rendering dlls if time gets > 30 seconds ahead, break it
+	int			disable_servercount;	// when we receive a frame and cl.servercount > cls.disable_servercount, clear disable_screen
+
+	// connection information
+	float		connect_time;			// for connection retransmits
+	netchan_t	netchan;
+} cls;
+
+//
+// SECTION Console log
+//
+
+typedef struct {Fixed_String fstr; float timestamp;} Console_Line;
+typedef struct {Console_Line* ptr; i64 head; i64 cap;} Console_Log; // NOTE Circular buffer
+
+global_variable Console_Log temp_global_console_log;
+
+// index 0 is most recent, 1 is second most recent, etc.
+typedef struct {String text; float timestamp;} Log_Line;
+procedure Log_Line get_log_line(i64 recency_index) {
+	assert(recency_index >= 0 && recency_index < temp_global_console_log.cap);
+	i64 actual_index = temp_global_console_log.head - 1 - recency_index;
+	if (actual_index < 0) {
+		actual_index += temp_global_console_log.cap;
+	}
+	assert(actual_index >= 0 && actual_index < temp_global_console_log.cap);
+	Console_Line* line = temp_global_console_log.ptr + actual_index;
+	Log_Line result = {.text = string_from_fixed_string(&line->fstr), .timestamp = line->timestamp};
+	return result;
+}
+
+procedure void add_line_to_console_log(String line) {
+	context.debug_log(STR("CONSOLE"), line);
+
+	Console_Line* console_line = temp_global_console_log.ptr + temp_global_console_log.head;
+	temp_global_console_log.head = (temp_global_console_log.head + 1) % temp_global_console_log.cap;
+
+	fixed_string_write_string(&console_line->fstr, line);
+	console_line->timestamp = cls.realtime;
+}
+
+procedure void cadd_line_to_console_log(String_Slice line_chunks) {temp_memory_block(&context.memory.temp) {
+	String line = concat(&context.memory.temp, line_chunks);
+	add_line_to_console_log(line);
+}}
+
+procedure void cdebug_log(String prefix, String_Slice line_chunks) {temp_memory_block(&context.memory.temp) {
+	context.debug_log(prefix, concat(&context.memory.temp, line_chunks));
+}}
+
+//
 // SECTION Asset files (pak0.pak, pak1.pak etc)
 //
 
@@ -617,121 +733,47 @@ procedure void set_key_binding(Key_Bindings* key_bindings, u8 key_code, String b
 	fixed_string_write_string(key_bindings->values + key_code, binding);
 }
 
-//
-// SECTION Game
-//
-
-typedef enum {
-	ca_uninitialized,
-	ca_disconnected, 	// not talking to a server
-	ca_connecting,		// sending request packets to the server
-	ca_connected,		// netchan_t established, waiting for svc_serverdata
-	ca_active			// game views should be displayed
-} Client_State;
-
-// TODO sort out this mess
-
-typedef enum {
-	NS_CLIENT,
-	NS_SERVER
-} netsrc_t;
-
 typedef struct {
-	bool allowoverflow;
-	bool overflowed;		// set to true if the buffer size failed
-	u8* data;
-	i32 maxsize;
-	i32 cursize;
-	i32 readcount;
-} sizebuf_t;
+	i32 down[2]; // key nums holding it down
+	u32 downtime; // msec timestamp
+	u32 msec; // msec down this frame
+	i32 state;
+} kbutton_t;
 
-#define	MAX_MSGLEN	1400
-typedef struct {
-	bool	fatal_error;
-	netsrc_t	sock;
-	int			last_received;
-	int			last_sent;			// for retransmits
-	int			incoming_sequence;
-	int			incoming_acknowledged;
-	int			incoming_reliable_acknowledged;	// single bit
-	int			incoming_reliable_sequence;		// single bit, maintained local
-	int			outgoing_sequence;
-	int			reliable_sequence;			// single bit
-	int			last_reliable_sequence;		// sequence number of last send
-
-	//  reliable staging and holding areas
-	sizebuf_t	message;						// writing buffer to send to server
-	u8		message_buf[MAX_MSGLEN - 16];		// leave space for header
-
-	// message is copied to this buffer when it is first transfered
-	int			reliable_length;
-	u8		reliable_buf[MAX_MSGLEN - 16];	// unacked reliable message
-} netchan_t;
-
-// Persistant through an arbitrary number of server connections
-global_variable struct {
-	Client_State state;
-
-	enum {
-		key_game,
-		key_console,
-		key_menu
-	} key_dest;
-
-	int			framecount;
-	int			realtime;			// always increasing, no clamping, etc
-	float		frametime;			// seconds since last frame
-
-	// screen rendering information
-	float		disable_screen;			// showing loading plaque between levels or changing rendering dlls if time gets > 30 seconds ahead, break it
-	int			disable_servercount;	// when we receive a frame and cl.servercount > cls.disable_servercount, clear disable_screen
-
-	// connection information
-	float		connect_time;			// for connection retransmits
-	netchan_t	netchan;
-} cls;
-
-//
-// SECTION Console log
-//
-
-typedef struct {Fixed_String fstr; float timestamp;} Console_Line;
-typedef struct {Console_Line* ptr; i64 head; i64 cap;} Console_Log; // NOTE Circular buffer
-
-global_variable Console_Log temp_global_console_log;
-
-// index 0 is most recent, 1 is second most recent, etc.
-typedef struct {String text; float timestamp;} Log_Line;
-procedure Log_Line get_log_line(i64 recency_index) {
-	assert(recency_index >= 0 && recency_index < temp_global_console_log.cap);
-	i64 actual_index = temp_global_console_log.head - 1 - recency_index;
-	if (actual_index < 0) {
-		actual_index += temp_global_console_log.cap;
+// TODO remove
+global_variable kbutton_t in_up;
+global_variable kbutton_t in_down;
+procedure char* Cmd_Argv(int arg);
+global_variable unsigned sys_frame_time;
+static void KeyDown(kbutton_t* b) {
+	char* c = Cmd_Argv(1);
+	i32 k = -1;
+	if (c[0]) {
+		k = atoi(c);
 	}
-	assert(actual_index >= 0 && actual_index < temp_global_console_log.cap);
-	Console_Line* line = temp_global_console_log.ptr + actual_index;
-	Log_Line result = {.text = string_from_fixed_string(&line->fstr), .timestamp = line->timestamp};
-	return result;
+
+	if (k != b->down[0] && k != b->down[1]) {
+		if (!b->down[0]) {
+			b->down[0] = k;
+		} else if (!b->down[1]) {
+			b->down[1] = k;
+		} else {
+			add_line_to_console_log(STR("Three keys down for a button!"));
+			return;
+		}
+
+		if (b->state & 1)
+			return;		// still down
+
+		// save timestamp
+		c = Cmd_Argv(2);
+		b->downtime = atoi(c);
+		if (!b->downtime)
+			b->downtime = sys_frame_time - 100;
+
+		b->state |= 1 + 2;	// down + impulse down
+	}
 }
-
-procedure void add_line_to_console_log(String line) {
-	context.debug_log(STR("CONSOLE"), line);
-
-	Console_Line* console_line = temp_global_console_log.ptr + temp_global_console_log.head;
-	temp_global_console_log.head = (temp_global_console_log.head + 1) % temp_global_console_log.cap;
-
-	fixed_string_write_string(&console_line->fstr, line);
-	console_line->timestamp = cls.realtime;
-}
-
-procedure void cadd_line_to_console_log(String_Slice line_chunks) {temp_memory_block(&context.memory.temp) {
-	String line = concat(&context.memory.temp, line_chunks);
-	add_line_to_console_log(line);
-}}
-
-procedure void cdebug_log(String prefix, String_Slice line_chunks) {temp_memory_block(&context.memory.temp) {
-	context.debug_log(prefix, concat(&context.memory.temp, line_chunks));
-}}
 
 //
 // SECTION String commands
@@ -852,6 +894,9 @@ procedure void string_command_bindlist(String_Command_Context* ctx) {
 		}
 	}
 }
+
+// TODO migrate
+procedure void string_command_moveup_plus(String_Command_Context* data) {UNUSED(data); KeyDown(&in_up);}
 
 // TODO remove
 #define	MAX_STRING_CHARS 1024
@@ -10177,17 +10222,6 @@ void IN_Accumulate (void);
 
 void CL_ParseLayout (void);
 
-//
-// cl_input
-//
-typedef struct
-{
-	int			down[2];		// key nums holding it down
-	unsigned	downtime;		// msec timestamp
-	unsigned	msec;			// msec down this frame
-	int			state;
-} kbutton_t;
-
 global_variable kbutton_t in_speed, in_use, in_attack;
 
 void CL_SendMove (usercmd_t *cmd);
@@ -13534,7 +13568,6 @@ void CL_ClearEffects (void)
 	CL_ClearLightStyles ();
 }
 
-global_variable unsigned sys_frame_time;
 global_variable unsigned	frame_msec;
 global_variable unsigned	old_sys_frame_time;
 
@@ -13566,45 +13599,7 @@ Key_Event (int key, bool down, unsigned time);
 global_variable kbutton_t	in_left, in_right, in_forward, in_back;
 global_variable kbutton_t	in_lookup, in_lookdown, in_moveleft, in_moveright;
 
-global_variable kbutton_t	in_up, in_down;
-
 global_variable int			in_impulse;
-
-void KeyDown (kbutton_t *b)
-{
-	int		k;
-	char	*c;
-
-	c = Cmd_Argv(1);
-	if (c[0])
-		k = atoi(c);
-	else
-		k = -1;		// typed manually at the console for continuous down
-
-	if (k == b->down[0] || k == b->down[1])
-		return;		// repeating key
-
-	if (!b->down[0])
-		b->down[0] = k;
-	else if (!b->down[1])
-		b->down[1] = k;
-	else
-	{
-		add_line_to_console_log(STR("Three keys down for a button!"));
-		return;
-	}
-
-	if (b->state & 1)
-		return;		// still down
-
-	// save timestamp
-	c = Cmd_Argv(2);
-	b->downtime = atoi(c);
-	if (!b->downtime)
-		b->downtime = sys_frame_time - 100;
-
-	b->state |= 1 + 2;	// down + impulse down
-}
 
 void KeyUp (kbutton_t *b)
 {
@@ -13646,7 +13641,6 @@ void KeyUp (kbutton_t *b)
 	b->state |= 4; 		// impulse up
 }
 
-procedure void string_command_moveup_plus(String_Command_Context* data) {UNUSED(data); KeyDown(&in_up);}
 procedure void string_command_moveup_minus(String_Command_Context* data) {UNUSED(data); KeyUp(&in_up);}
 procedure void string_command_movedown_plus(String_Command_Context* data) {UNUSED(data); KeyDown(&in_down);}
 procedure void string_command_movedown_minus(String_Command_Context* data) {UNUSED(data); KeyUp(&in_down);}
